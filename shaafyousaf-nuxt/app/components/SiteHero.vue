@@ -1,8 +1,9 @@
 <script setup lang="ts">
 const backgroundImage = '/optimized/images/_DSC4379.webp'
-// Depth map for the photo above (white = near), made once with Depth Anything V2 Small
+// Lossless DepthPro + DAV2 spatial depth map generated from the 24MP camera original
 const depthImage = '/optimized/images/_DSC4379_depth.webp'
-// Once the 3D scene has popped in, the photo underneath fades away
+// Once the 3D scene has settled, fade the static photo underneath so gaps
+// between foreground spheres and parted cursor dots reveal the dark starfield
 const splatsOn = ref(false)
 const overlayImage = '/optimized/resources/blackSideOverlayGradient.webp'
 </script>
@@ -66,9 +67,6 @@ const overlayImage = '/optimized/resources/blackSideOverlayGradient.webp'
   object-fit: cover;
 }
 
-/* Once the 3D scene has popped in, the photo underneath fades out
-   completely: the gaps behind near particles and under the cursor then
-   show the dark page and its stars, not a second copy */
 .hero-image {
   transition: opacity 0.8s ease;
 }

@@ -1,20 +1,17 @@
 <script setup lang="ts">
-// The hero photo as a small 3D scene. A depth map (Depth Anything V2 Small, run
-// once offline) turns the flat photo into depth, and a perspective camera
-// orbits and eases in and out around it, so it is always gently moving.
+// The hero portrait as a detailed 3D sphere/splat scene in plain WebGL1.
 //
-// Two layers, drawn with the same camera:
-//  - The photo itself, at full resolution, on a mesh shaped by the depth map.
-//    This keeps you and the window as sharp and cinematic as the original.
-//  - Gaussian splats where things are near: the nearer an object (the
-//    curtain, pillar, ring light), the more it is made of floating balls and
-//    the wider apart they are. Around the cursor a few balls ease away from it.
-// On load it starts as the flat photo and eases into the 3D scene.
-// Plain WebGL, no libraries.
-//
-// The original <img> stays underneath: once this is ready the hero turns it
-// into a soft glow, so it only lends light to the gaps. Without WebGL
-// or with reduced motion it is all visitors see.
+// Powered by the 24MP camera master and a lossless DepthPro + DAV2 depth map:
+//  - Layer 1 (Raymarched 3D Surface): renders the sharp portrait in true
+//    perspective parallax pivoted on Shaaf (depth 0.26) with silhouette cliff
+//    de-smearing. Smoothly gives way on near foreground bokeh and inside the
+//    cursor's glowing hover lens.
+//  - Layer 2 (Detailed Retina 3D Spheres + Luminous Hover Glow): depth-sorted
+//    3D pearls at full 2x Retina DPR with 3-point sphere shading (key light,
+//    glossy catchlight, and warm Fresnel rim). Sphere size and hover physics
+//    scale with depth — tiny packed pearls on the distant window, fine detailed
+//    beads on Shaaf, medium spheres on the ring light, and large warm orbs on
+//    the foreground lamp — glowing warmly under the cursor.
 
 interface Props {
   color: string
@@ -29,144 +26,192 @@ const props = withDefaults(defineProps<Props>(), {
   focusPhone: () => [0.62, 0.5],
 })
 
-// settled: the pop into 3D has finished, so the photo underneath can go
 const emit = defineEmits<{ ready: []; settled: [] }>()
 
 const canvas = ref<HTMLCanvasElement>()
 const ready = ref(false)
 
 const PHONE = '(max-width: 768px)'
-const OVERSCAN = 1.04 // so small camera moves don't pull an edge into view
-// Camera orbit, in radians: the idle sway and the extra the mouse can add
-const YAW_IDLE = 0.036
-const PITCH_IDLE = 0.018
-const YAW_MOUSE = 0.075
-const PITCH_MOUSE = 0.04
-const DOLLY = 0.072 // how far the camera eases in and out, in scene units
-// Hover is kept gentle so it still reads as a 3D scene
-const HOVER_RADIUS_CSS_PX = 90
-const HOVER_SWELL = 0.35 // extra splat size at the cursor, as a multiple of base
-const HOVER_REPEL_CSS_PX = 12 // how far splats are pushed from the cursor
-// On load the flat photo eases into the 3D scene
-const SPATIAL_DELAY = 0.35 // hold the flat photo a beat before it pops into 3D
-const SPATIAL_SECONDS = 1.3 // the pop, including a small overshoot
-const CAMERA_SECONDS = 2.6 // the camera's push and swing, with a long ease-out
-const MESH_COLS = 160 // vertices across the photo mesh
-// Kept light on purpose: it's a portfolio hero, not a benchmark
-const SPLAT_CSS_PX = 4.4 // one splat per this many CSS px of drawn photo
-const MAX_DPR = 1.25
-const IDLE_FPS = 30 // the idle motion is slow, so 30 fps looks the same
-// Depth (0 far, 1 near) where things start turning into particles. Shared
-// with the shaders, and used to skip drawing splats that can't show
-const FOCUS_NEAR = 0.3
+const OVERSCAN = 1.048 // eased from 1.0 on load so Frame 1 matches <img> identically
+const PIVOT = 0.26 // Shaaf's depth in the normalized DepthPro map (0 = far, 1 = near)
 
-// Shared by both layers: depth-map value -> 3D point -> back to the screen
-// through the moving camera.
-//  - The map is inverse depth (white = near), so values are mapped through 1/z
-//    into distances between Z_NEAR and Z_FAR.
-//  - The lens has a ~50 degree field of view; at rest it reproduces the photo.
-//  - The camera orbits a pivot at your depth, so you stay put while nearer
-//    things swing one way and farther ones the other.
-const PROJECT = `
+// Near foreground bokeh threshold: keeps the right wall (<=0.64) completely
+// clean at rest while turning the foreground orange lamp (0.74..0.83) into
+// warm 3D bokeh spheres
+const FOCUS_NEAR = 0.68
+const BOKEH_FULL = 0.83
+
+// Camera parallax amplitude (UV units per unit depth from PIVOT)
+const SHIFT_IDLE_X = 0.015
+const SHIFT_IDLE_Y = 0.007
+const SHIFT_MOUSE_X = 0.032
+const SHIFT_MOUSE_Y = 0.017
+const DOLLY_IDLE = 0.022
+
+// Hover lens & depth-reactive sphere physics
+const HOVER_RADIUS_CSS_PX = 126
+const HOVER_SWELL = 0.38
+const HOVER_REPEL_CSS_PX = 13
+
+// Smooth entrance from flat photo -> 3D spatial scene
+const INTRO_DELAY = 0.25
+const INTRO_SECONDS = 1.6
+const SWEEP_SECONDS = 2.6
+
+const SPLAT_CSS_PX = 3.3 // ~440 cols at full 2x Retina: crisp individual 3D pearls, zero sand noise
+const MAX_DPR = 2.0 // full 2x Retina sharpness on every sphere rim & catchlight
+const IDLE_FPS = 30
+
+const SHARED_GLSL = `
+const float PIVOT = ${PIVOT.toFixed(3)};
+const float FOCUS_NEAR = ${FOCUS_NEAR.toFixed(3)};
+const float BOKEH_FULL = ${BOKEH_FULL.toFixed(3)};
+
+float bokehAt(float d, float depthAmt) {
+  return clamp(smoothstep(FOCUS_NEAR, BOKEH_FULL, d) * depthAmt, 0.0, 1.0);
+}
+`
+
+// ---------- Layer 1: Raymarched 3D sharp portrait ----------
+
+const SCENE_VERT = `
+attribute vec2 aPos;
+void main() {
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}
+`
+
+const SCENE_FRAG = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+
+uniform sampler2D uColor;
+uniform sampler2D uDepth;
+uniform vec2 uCanvas;
 uniform vec2 uDispSize;
 uniform vec2 uDispOffset;
-uniform vec2 uRot;
+uniform vec2 uDepthTexel;
+uniform vec2 uColorTexel;
+uniform vec2 uShift;
 uniform float uDolly;
-uniform float uAspect;
-// 0 = the flat photo, 1 = full depth; eased up once on load
 uniform float uDepthAmt;
-
-const float Z_NEAR = 1.4;
-const float Z_FAR = 4.0;
-const float FOCAL = 2.14;
-const float PIVOT_DEPTH = 0.35;
-
-// Depth of field, in depth-map units (0 far, 1 near): from FOCUS_NEAR things
-// start turning into particles, fully by BOKEH_FULL. You sit around 0.35.
-const float FOCUS_NEAR = ${FOCUS_NEAR.toFixed(3)};
-const float BOKEH_FULL = 0.66;
-
-float bokehAt(float d) {
-  return clamp(smoothstep(FOCUS_NEAR, BOKEH_FULL, d) * uDepthAmt, 0.0, 1.0);
-}
-
-float distanceAt(float d) {
-  return 1.0 / mix(1.0 / Z_FAR, 1.0 / Z_NEAR, d);
-}
-
-// Screen position in canvas px, and how much nearer (>1) or farther it got
-vec3 project(vec2 uv, float d) {
-  // Flattened onto your depth while the scene is still the flat photo
-  float z = distanceAt(mix(PIVOT_DEPTH, d, uDepthAmt));
-  vec2 sxy = vec2(uv.x - 0.5, (uv.y - 0.5) / uAspect) * 2.0;
-  vec3 P = vec3(sxy * z / FOCAL, z);
-
-  float pivot = distanceAt(PIVOT_DEPTH);
-  P.z -= pivot;
-  float cy = cos(uRot.x), sy = sin(uRot.x);
-  P = vec3(cy * P.x + sy * P.z, P.y, -sy * P.x + cy * P.z);
-  float cp = cos(uRot.y), sp = sin(uRot.y);
-  P = vec3(P.x, cp * P.y - sp * P.z, sp * P.y + cp * P.z);
-  P.z += pivot - uDolly;
-
-  vec2 s2 = FOCAL * P.xy / P.z;
-  vec2 uv2 = vec2(s2.x * 0.5 + 0.5, s2.y * uAspect * 0.5 + 0.5);
-  return vec3(uDispOffset + uv2 * uDispSize, z / P.z);
-}
-
-vec4 toClip(vec2 p, vec2 canvas) {
-  vec2 c = (p / canvas) * 2.0 - 1.0;
-  return vec4(c.x, -c.y, 0.0, 1.0);
-}
-`
-
-// ---------- Layer 1: the sharp photo on a depth mesh ----------
-
-const MESH_VERT = `
-attribute vec2 aUv;
-attribute float aDepth;
-uniform vec2 uCanvas;
-varying vec2 vUv;
-varying float vBokeh;
-${PROJECT}
-void main() {
-  vUv = aUv;
-  vBokeh = bokehAt(aDepth);
-  gl_Position = toClip(project(aUv, aDepth).xy, uCanvas);
-}
-`
-
-// Fades out where things turn into particles: near objects, and around the
-// cursor, so the splats there take over
-const MESH_FRAG = `
-precision mediump float;
-uniform sampler2D uColor;
 uniform vec2 uMouse;
 uniform float uHover;
 uniform float uHoverRadius;
-uniform float uCanvasH;
-varying vec2 vUv;
-varying float vBokeh;
+
+${SHARED_GLSL}
+
+const int STEPS = 26;
+const int REFINE = 5;
+
+vec2 unprojectUv(vec2 uvBase, float dRay) {
+  float rel = (dRay - PIVOT) * uDepthAmt;
+  return 0.5 + (uvBase - 0.5 - rel * uShift) / (1.0 + rel * uDolly);
+}
+
 void main() {
-  vec2 fc = vec2(gl_FragCoord.x, uCanvasH - gl_FragCoord.y);
-  float d = length(fc - uMouse);
-  float k = exp(-(d * d) / (2.0 * uHoverRadius * uHoverRadius)) * uHover;
-  // Under the cursor the photo gives way completely to its beads
-  float a = (1.0 - 0.88 * vBokeh) * (1.0 - k);
-  gl_FragColor = vec4(texture2D(uColor, vUv).rgb * a, a);
+  vec2 fc = vec2(gl_FragCoord.x, uCanvas.y - gl_FragCoord.y);
+  vec2 uvBase = (fc - uDispOffset) / uDispSize;
+
+  float dFinal = PIVOT;
+  vec2 uvHit = clamp(uvBase, vec2(0.001), vec2(0.999));
+
+  if (uDepthAmt >= 0.0005) {
+    float dPrev = 1.0;
+    float dHit = 0.0;
+    bool hit = false;
+
+    for (int i = 1; i <= STEPS; i++) {
+      float dRay = 1.0 - float(i) / float(STEPS);
+      vec2 uv = unprojectUv(uvBase, dRay);
+      float dSurf = texture2D(uDepth, clamp(uv, vec2(0.001), vec2(0.999))).r;
+      if (dSurf >= dRay) {
+        dHit = dRay;
+        hit = true;
+        break;
+      }
+      dPrev = dRay;
+    }
+
+    float dLo = dHit;
+    float dHi = dPrev;
+    if (hit) {
+      for (int j = 0; j < REFINE; j++) {
+        float dMid = 0.5 * (dLo + dHi);
+        vec2 uvMid = unprojectUv(uvBase, dMid);
+        float dSurf = texture2D(uDepth, clamp(uvMid, vec2(0.001), vec2(0.999))).r;
+        if (dSurf >= dMid) {
+          dLo = dMid;
+        } else {
+          dHi = dMid;
+        }
+      }
+    }
+
+    dFinal = hit ? 0.5 * (dLo + dHi) : 0.0;
+    uvHit = clamp(unprojectUv(uvBase, dFinal), vec2(0.001), vec2(0.999));
+  } else {
+    dFinal = texture2D(uDepth, uvHit).r;
+  }
+
+  // Step disoccluded silhouette skirts downhill onto clean background texels
+  vec2 dx = vec2(uDepthTexel.x * 2.0, 0.0);
+  vec2 dy = vec2(0.0, uDepthTexel.y * 2.0);
+  float dL = texture2D(uDepth, uvHit - dx).r;
+  float dR = texture2D(uDepth, uvHit + dx).r;
+  float dU = texture2D(uDepth, uvHit - dy).r;
+  float dD = texture2D(uDepth, uvHit + dy).r;
+
+  vec2 grad = vec2(dR - dL, dD - dU);
+  float gradLen = length(grad);
+  float dMin = min(min(dL, dR), min(dU, dD));
+  float dMax = max(max(dL, dR), max(dU, dD));
+
+  float onSkirt = 1.0 - smoothstep(mix(dMin, dMax, 0.45), mix(dMin, dMax, 0.85), dFinal);
+  float cliff = smoothstep(0.035, 0.11, gradLen) * onSkirt * smoothstep(0.0, 0.35, uDepthAmt);
+  vec2 downhill = gradLen > 0.0001 ? (-grad / gradLen) : vec2(0.0);
+  vec2 uvClean = clamp(uvHit + downhill * cliff * uDepthTexel * 3.5, vec2(0.001), vec2(0.999));
+
+  vec3 col = texture2D(uColor, uvClean).rgb;
+  if (cliff > 0.02) {
+    vec2 tang = vec2(-downhill.y, downhill.x) * uColorTexel * 1.6;
+    vec3 cA = texture2D(uColor, clamp(uvClean + tang, vec2(0.001), vec2(0.999))).rgb;
+    vec3 cB = texture2D(uColor, clamp(uvClean - tang, vec2(0.001), vec2(0.999))).rgb;
+    col = mix(col, 0.5 * col + 0.25 * (cA + cB), cliff * 0.65);
+  }
+
+  float b = bokehAt(dFinal, uDepthAmt);
+  float dist = length(fc - uMouse);
+  float k = exp(-(dist * dist) / (2.0 * uHoverRadius * uHoverRadius)) * uHover;
+
+  // Keep a subtle warm luminous underglow behind both the foreground lamp spheres
+  // and the hovered 3D pearls so tiny gaps radiate soft light instead of harsh black
+  vec3 warmLift = mix(col, vec3(1.0, 0.94, 0.82), 0.30);
+  float hoverDissolve = smoothstep(0.05, 0.40, k);
+  float a = (1.0 - 0.62 * b) * (1.0 - 0.84 * hoverDissolve);
+  vec3 ambientGlow = warmLift * (0.14 * k);
+
+  gl_FragColor = vec4(col * a + ambientGlow, a);
 }
 `
 
-// ---------- Layer 2: splats, for near bokeh and around the cursor ----------
+// ---------- Layer 2: Detailed 3D spheres & luminous hover glow ----------
 
-// Splats: near objects are made of them, spaced wider the nearer they are;
-// around the cursor the photo breaks into them and they are pushed away
 const SPLAT_VERT = `
 attribute vec2 aUv;
 attribute vec3 aColor;
 attribute float aDepth;
 attribute float aSeed;
+
 uniform vec2 uCanvas;
+uniform vec2 uDispSize;
+uniform vec2 uDispOffset;
+uniform vec2 uShift;
+uniform float uDolly;
+uniform float uDepthAmt;
 uniform float uTime;
 uniform vec2 uMouse;
 uniform float uHover;
@@ -174,12 +219,22 @@ uniform float uSpacing;
 uniform float uDpr;
 uniform float uHoverRadius;
 uniform float uSwell;
-uniform float uMaxSize;
 uniform float uRepel;
+uniform float uMaxSize;
+
 varying vec3 vColor;
 varying float vAlpha;
 varying float vShape;
-${PROJECT}
+varying float vDepthScale;
+varying float vGlow;
+varying float vHaloScale;
+
+${SHARED_GLSL}
+
+vec2 projectUv(vec2 uv, float d) {
+  float rel = (d - PIVOT) * uDepthAmt;
+  return 0.5 + (uv - 0.5) * (1.0 + rel * uDolly) + rel * uShift;
+}
 
 void cull() {
   gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
@@ -187,73 +242,136 @@ void cull() {
 }
 
 void main() {
-  float s = aSeed * 6.2831853;
-  // 0 sharp, 1 nearest: how much this splat is a particle
-  float b = bokehAt(aDepth);
+  float phase = aSeed * 6.2831853;
+  float b = bokehAt(aDepth, uDepthAmt);
 
-  // Each particle sits at its own depth around the surface, so together they
-  // form a volume that shifts in parallax instead of a flat sheet
-  float scatter = (fract(aSeed * 91.7) - 0.5) * 0.3 * b;
-  vec3 pr = project(aUv, clamp(aDepth + scatter, 0.0, 1.0));
-  vec2 p = pr.xy;
+  // Continuous 0..1 depth factor across the scene (0 = far city, 1 = near lamp)
+  float depthNorm = smoothstep(0.08, 0.84, aDepth);
 
-  // Alive: particles float, slow and wide; the rest barely move
-  float speed = mix(0.55, 0.3, b);
-  float drift = (0.35 + b * 4.0) * uDpr;
-  p += vec2(sin(uTime * speed + s), cos(uTime * speed * 0.85 + s * 1.7)) * drift;
+  // Volumetric depth scatter on near bokeh spheres so they shift in 3D layers
+  float scatter = (fract(aSeed * 91.7) - 0.5) * 0.14 * b;
+  float dRest = clamp(aDepth + scatter, 0.0, 1.0);
 
-
-  vec2 away = p - uMouse;
+  vec2 pRest = uDispOffset + projectUv(aUv, dRest) * uDispSize;
+  vec2 away = pRest - uMouse;
   float dist = length(away);
   float k = exp(-(dist * dist) / (2.0 * uHoverRadius * uHoverRadius)) * uHover;
-  float kk = smoothstep(0.03, 0.3, k);
+  float hoverShow = smoothstep(0.015, 0.25, k);
+  float bokehShow = smoothstep(0.02, 0.22, b);
+  float show = max(bokehShow, hoverShow);
 
-  // Spacing: the nearer, the fewer splats are kept (down to ~1 in 4.5). Under
-  // the cursor every splat shows at full strength, so the beads rebuild the
-  // image there with nothing behind them
-  float keep = mix(1.0, 0.22, b);
-  float show = max(smoothstep(0.02, 0.2, b), smoothstep(0.0, 0.25, k));
+  // 100% density on far/mid surfaces so spheres pack like lush 3D pearls with
+  // zero sand-like gaps; near huge spheres thin out gracefully
+  float keepRest = mix(1.0, 0.36, b);
+  float keepHover = mix(1.0, 0.46, smoothstep(0.55, 0.86, aDepth));
+  float keep = mix(keepRest, keepHover, hoverShow);
+
   if (show < 0.01 || aSeed > keep) {
     cull();
     return;
   }
 
-  // Eased away from the cursor: no push at the exact centre (so no hole opens
-  // there), strongest a little way out, fading off with distance
-  if (dist > 0.001) p += (away / dist) * uRepel * k * smoothstep(0.0, uHoverRadius * 0.45, dist);
+  // On hover, spheres lift forward in 3D depth (stronger lift on nearer objects)
+  float dActive = clamp(dRest + k * (0.025 + 0.08 * depthNorm) * uDepthAmt, 0.0, 1.0);
+  vec2 p = uDispOffset + projectUv(aUv, dActive) * uDispSize;
 
-  float size = uSpacing * pr.z * mix(1.8, 2.7, b) * (1.0 + mix(0.08, 0.15, b) * sin(uTime * 0.9 + s * 3.0));
-  size *= 1.0 + uSwell * k;
+  // Ambient float: gentle breathing on bokeh spheres, subtle shimmer when hovered
+  float speed = mix(0.60, 0.30, depthNorm);
+  float drift = (b * 2.8 + k * (0.25 + 1.0 * depthNorm)) * uDpr;
+  p += vec2(sin(uTime * speed + phase), cos(uTime * speed * 0.85 + phase * 1.7)) * drift;
 
-  gl_Position = toClip(p, uCanvas);
-  gl_PointSize = min(size, uMaxSize);
+  // Depth-scaled radial cursor push
+  if (dist > 0.001) {
+    float depthPush = mix(0.25, 1.35, pow(max(depthNorm, 0.0001), 1.2));
+    float centerTaper = smoothstep(0.0, uHoverRadius * 0.42, dist);
+    p += (away / dist) * uRepel * depthPush * k * centerTaper;
+  }
+
+  // Full-bodied 3D pearl diameters (overlap cleanly so every sphere shows round
+  // 3D shading without gritty black pinholes, while scaling noticeably by depth):
+  //   far window (~0.10): crisp ~1.72x small pearls
+  //   Shaaf (~0.26):      detailed ~2.02x 3D beads
+  //   ring light (~0.47): bold ~2.55x 3D spheres
+  //   near lamp (~0.78):  huge ~3.55x floating 3D orbs
+  float depthSizeMult = mix(1.72, 3.55, pow(max(depthNorm, 0.0001), 1.25));
+  float persp = 1.0 + (dActive - PIVOT) * (uDolly + 0.22) * uDepthAmt;
+  float breathe = 1.0 + mix(0.02, 0.09, b) * sin(uTime * 0.9 + phase * 3.0);
+  float depthSwell = 1.0 + uSwell * mix(0.28, 1.10, depthNorm) * k;
+
+  float coreSize = uSpacing * depthSizeMult * persp * breathe * depthSwell;
+
+  // Expand point sprite box on hover to carry a soft additive bloom halo
+  float glow = pow(max(k, 0.0001), 0.72) * step(0.002, k);
+  float haloScale = 1.0 + 0.42 * glow;
+
+  vec2 clip = (p / uCanvas) * 2.0 - 1.0;
+  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+  gl_PointSize = min(coreSize * haloScale, uMaxSize);
+
   vColor = aColor;
-  // Particles are soft-edged balls; in-focus splats stay Gaussian
-  vShape = max(b, kk);
-  vAlpha = show * mix(1.0, 0.92, b);
+  vShape = max(b, smoothstep(0.03, 0.26, k));
+  vDepthScale = depthNorm;
+  vGlow = glow;
+  vHaloScale = haloScale;
+  vAlpha = show * mix(1.0, 0.94, b);
 }
 `
 
 const SPLAT_FRAG = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
+
 varying vec3 vColor;
 varying float vAlpha;
 varying float vShape;
+varying float vDepthScale;
+varying float vGlow;
+varying float vHaloScale;
+
 void main() {
-  vec2 c = gl_PointCoord * 2.0 - 1.0;
+  vec2 raw = gl_PointCoord * 2.0 - 1.0;
+  float rawR2 = dot(raw, raw);
+  if (rawR2 > 1.0) discard;
+
+  vec2 c = raw * vHaloScale;
   float r2 = dot(c, c);
-  if (r2 > 1.0) discard;
-  // Gaussian when in focus; a lit sphere when it is a particle
-  float gauss = exp(-r2 * 2.6);
-  float disc = smoothstep(1.0, 0.75, sqrt(r2));
-  float a = mix(gauss, disc, vShape) * vAlpha;
-  // Sphere shading: light from the top left, a soft highlight, darker rim
-  vec3 n = vec3(c.x, c.y, sqrt(max(0.0, 1.0 - r2)));
-  float diffuse = max(0.0, dot(n, normalize(vec3(-0.45, -0.55, 0.7))));
-  float spec = pow(diffuse, 18.0) * 0.35;
-  vec3 lit = vColor * (0.55 + 0.6 * diffuse) + spec;
-  vec3 col = mix(vColor, lit, vShape);
-  gl_FragColor = vec4(col * a, a);
+  float r = sqrt(r2);
+
+  // --- 1. Crisp Retina 3D pearl core (|c| <= 1.0) ---
+  float coreAlpha = 0.0;
+  vec3 coreCol = vColor;
+
+  if (r2 <= 1.0) {
+    float gauss = exp(-r2 * 2.6);
+    float disc = smoothstep(1.0, 0.80, r);
+    coreAlpha = mix(gauss, disc, vShape) * vAlpha;
+
+    // 3-point sculptural sphere lighting:
+    //  - Key light from top-left window/lamp
+    //  - Glossy pinpoint catchlight
+    //  - Rim AO for bead separation + warm pearlescent Fresnel rim glow on hover
+    float nz = sqrt(max(0.0, 1.0 - r2));
+    vec3 n = vec3(c.x, c.y, nz);
+    float key = max(0.0001, dot(n, normalize(vec3(-0.44, -0.54, 0.72))));
+    float spec = pow(key, 30.0) * (0.34 + 0.36 * vGlow);
+    float rimAo = mix(0.68, 1.0, nz);
+
+    float fresnel = pow(1.0 - nz, 2.0) * vGlow;
+    vec3 glowTint = mix(max(vColor, vec3(0.28, 0.24, 0.18)), vec3(1.0, 0.95, 0.84), 0.38);
+
+    vec3 lit = vColor * rimAo * (0.62 + 0.56 * key + 0.32 * vGlow) + spec + glowTint * (0.36 * fresnel);
+    coreCol = mix(vColor, lit, vShape);
+  }
+
+  // --- 2. Soft additive hover bloom corona ---
+  float bloom = exp(-r2 * 1.55) * smoothstep(vHaloScale, 0.30, r) * vGlow * vAlpha;
+  vec3 bloomTint = mix(max(vColor, vec3(0.30, 0.25, 0.18)), vec3(1.0, 0.94, 0.80), 0.35);
+  vec3 bloomCol = bloomTint * (bloom * 0.14);
+
+  gl_FragColor = vec4(coreCol * coreAlpha + bloomCol, coreAlpha);
 }
 `
 
@@ -267,32 +385,37 @@ function loadImage(src: string) {
   })
 }
 
-function sample(img: HTMLImageElement, w: number, h: number) {
+function sampleImage(img: HTMLImageElement, w: number, h: number) {
   const c = document.createElement('canvas')
   c.width = w
   c.height = h
   const ctx = c.getContext('2d', { willReadFrequently: true })!
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
   ctx.drawImage(img, 0, 0, w, h)
   return ctx.getImageData(0, 0, w, h).data
 }
 
-function program(gl: WebGLRenderingContext, vert: string, frag: string) {
+function createProgram(gl: WebGLRenderingContext, vert: string, frag: string) {
   const compile = (type: number, src: string) => {
     const sh = gl.createShader(type)!
     gl.shaderSource(sh, src)
     gl.compileShader(sh)
-    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh) || 'shader')
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(sh) || 'shader')
+    }
     return sh
   }
   const prog = gl.createProgram()!
   gl.attachShader(prog, compile(gl.VERTEX_SHADER, vert))
   gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, frag))
   gl.linkProgram(prog)
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || 'link')
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(prog) || 'link')
+  }
   return prog
 }
 
-// WebGL1 has no vertex array objects, so each layer rebinds its buffers
 function makeAttrs(gl: WebGLRenderingContext, prog: WebGLProgram, list: [string, Float32Array, number][]) {
   const bound = list.map(([name, data, size]) => {
     const buf = gl.createBuffer()!
@@ -301,7 +424,7 @@ function makeAttrs(gl: WebGLRenderingContext, prog: WebGLProgram, list: [string,
     return { loc: gl.getAttribLocation(prog, name), buf, size }
   })
   return () => {
-    for (let i = 0; i < 8; i++) gl.disableVertexAttribArray(i)
+    for (let i = 0; i < 6; i++) gl.disableVertexAttribArray(i)
     for (const { loc, buf, size } of bound) {
       if (loc < 0) continue
       gl.bindBuffer(gl.ARRAY_BUFFER, buf)
@@ -311,26 +434,37 @@ function makeAttrs(gl: WebGLRenderingContext, prog: WebGLProgram, list: [string,
   }
 }
 
+function createTexture(gl: WebGLRenderingContext, unit: number, img: HTMLImageElement) {
+  const tex = gl.createTexture()!
+  gl.activeTexture(gl.TEXTURE0 + unit)
+  gl.bindTexture(gl.TEXTURE_2D, tex)
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img)
+  return tex
+}
+
 let cleanup = () => {}
 
 onMounted(async () => {
   if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
-  // Visitors on Data Saver keep the plain photo
   if ((navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData) return
   const el = canvas.value
   if (!el) return
-  // Wait until the page has painted and the browser is idle, so none of the
-  // setup below competes with the photo and text showing up
+
   await new Promise<void>((resolve) => {
     const idle = () =>
       'requestIdleCallback' in window
-        ? window.requestIdleCallback(() => resolve(), { timeout: 1500 })
-        : setTimeout(resolve, 200)
+        ? window.requestIdleCallback(() => resolve(), { timeout: 1400 })
+        : setTimeout(resolve, 180)
     if (document.readyState === 'complete') idle()
     else window.addEventListener('load', idle, { once: true })
   })
 
-  const gl = el.getContext('webgl', { premultipliedAlpha: true, antialias: false, alpha: true })
+  const gl = el.getContext('webgl', { premultipliedAlpha: true, antialias: false, alpha: true, depth: false })
   if (!gl) return
 
   let colorImg: HTMLImageElement
@@ -341,72 +475,31 @@ onMounted(async () => {
     return
   }
 
-  const phone = window.matchMedia(PHONE).matches
-  const imgAspect = colorImg.naturalWidth / colorImg.naturalHeight
-
-  let meshProg: WebGLProgram
+  let sceneProg: WebGLProgram
   let splatProg: WebGLProgram
   try {
-    meshProg = program(gl, MESH_VERT, MESH_FRAG)
-    splatProg = program(gl, SPLAT_VERT, SPLAT_FRAG)
+    sceneProg = createProgram(gl, SCENE_VERT, SCENE_FRAG)
+    splatProg = createProgram(gl, SPLAT_VERT, SPLAT_FRAG)
   } catch {
     return
   }
 
-  // ---------- Photo mesh ----------
-  const mCols = MESH_COLS
-  const mRows = Math.round(MESH_COLS / imgAspect)
-  const mDepth = sample(depthImg, mCols, mRows)
-  const mUv = new Float32Array(mCols * mRows * 2)
-  const mDep = new Float32Array(mCols * mRows)
-  for (let y = 0; y < mRows; y++) {
-    for (let x = 0; x < mCols; x++) {
-      const i = y * mCols + x
-      mUv[i * 2] = x / (mCols - 1)
-      mUv[i * 2 + 1] = y / (mRows - 1)
-      mDep[i] = mDepth[i * 4]! / 255
-    }
-  }
-  const idx = new Uint16Array((mCols - 1) * (mRows - 1) * 6)
-  let n = 0
-  for (let y = 0; y < mRows - 1; y++) {
-    for (let x = 0; x < mCols - 1; x++) {
-      const a = y * mCols + x
-      const b = a + 1
-      const c = a + mCols
-      const d = c + 1
-      idx.set([a, c, b, b, c, d], n)
-      n += 6
-    }
-  }
-  const meshAttrs = makeAttrs(gl, meshProg, [
-    ['aUv', mUv, 2],
-    ['aDepth', mDep, 1],
+  const phone = window.matchMedia(PHONE).matches
+  const imgAspect = colorImg.naturalWidth / colorImg.naturalHeight
+  const colorTex = createTexture(gl, 0, colorImg)
+  const depthTex = createTexture(gl, 1, depthImg)
+
+  const quadAttrs = makeAttrs(gl, sceneProg, [
+    ['aPos', new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), 2],
   ])
-  const idxBuf = gl.createBuffer()
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf)
-  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW)
 
-  const tex = gl.createTexture()
-  gl.bindTexture(gl.TEXTURE_2D, tex)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, colorImg)
-
-  // ---------- Splats ----------
-  // One per SPLAT_CSS_PX of drawn photo (~60k at 1440px wide)
   const heroRect = el.getBoundingClientRect()
   const drawnWidth = Math.max(heroRect.width, heroRect.height * imgAspect)
-  const gridW = Math.round(Math.min(360, Math.max(120, drawnWidth / SPLAT_CSS_PX)))
+  const gridW = Math.round(Math.min(450, Math.max(180, drawnWidth / SPLAT_CSS_PX)))
   const gridH = Math.round(gridW / imgAspect)
-  const colors = sample(colorImg, gridW, gridH)
-  const depths = sample(depthImg, gridW, gridH)
+  const colors = sampleImage(colorImg, gridW, gridH)
+  const depths = sampleImage(depthImg, gridW, gridH)
 
-  // Only the columns that can be on screen: on a portrait phone the photo is
-  // cropped to about a third of its width, so the rest is never built.
-  // A margin covers the camera's sway.
   const [fx] = phone ? props.focusPhone : props.focus
   const visibleShare = Math.min(1, heroRect.width / drawnWidth)
   const margin = 0.06
@@ -414,11 +507,13 @@ onMounted(async () => {
   const u1 = Math.min(1, u0 + visibleShare + margin * 2)
   const x0 = Math.floor(u0 * gridW)
   const x1 = Math.ceil(u1 * gridW)
-  const cells: number[] = []
-  for (let y = 0; y < gridH; y++) for (let x = x0; x < x1; x++) cells.push(y * gridW + x)
 
-  // Far splats first so near ones paint over them. Depths are bytes, so a
-  // counting sort does it in one pass instead of a comparison sort
+  const cells: number[] = []
+  for (let y = 0; y < gridH; y++) {
+    for (let x = x0; x < x1; x++) cells.push(y * gridW + x)
+  }
+
+  // O(N) counting sort from far (0) to near (255)
   const count = cells.length
   const starts = new Uint32Array(257)
   for (const i of cells) {
@@ -437,21 +532,28 @@ onMounted(async () => {
   const sRgb = new Float32Array(count * 3)
   const sDep = new Float32Array(count)
   const sSeed = new Float32Array(count)
+
+  let rng = 0x9e3779b9
+  const rand = () => {
+    rng ^= rng << 13
+    rng ^= rng >>> 17
+    rng ^= rng << 5
+    return (rng >>> 0) / 4294967296
+  }
+
   for (let k = 0; k < count; k++) {
     const i = order[k]!
     const x = i % gridW
     const y = (i / gridW) | 0
-    // Jitter inside each cell so the grid doesn't show
-    sUv[k * 2] = (x + 0.5 + (Math.random() - 0.5) * 0.7) / gridW
-    sUv[k * 2 + 1] = (y + 0.5 + (Math.random() - 0.5) * 0.7) / gridH
+    sUv[k * 2] = (x + 0.5 + (rand() - 0.5) * 0.52) / gridW
+    sUv[k * 2 + 1] = (y + 0.5 + (rand() - 0.5) * 0.52) / gridH
     sRgb[k * 3] = colors[i * 4]! / 255
     sRgb[k * 3 + 1] = colors[i * 4 + 1]! / 255
     sRgb[k * 3 + 2] = colors[i * 4 + 2]! / 255
     sDep[k] = depths[i * 4]! / 255
-    sSeed[k] = Math.random()
+    sSeed[k] = rand()
   }
-  // Without the cursor, only splats from FOCUS_NEAR forward can show; they
-  // are the tail of the depth-sorted list, so draw just that range
+
   let firstNear = 0
   while (firstNear < count && sDep[firstNear]! < FOCUS_NEAR) firstNear++
 
@@ -463,23 +565,30 @@ onMounted(async () => {
   ])
 
   const loc = (prog: WebGLProgram) => (name: string) => gl.getUniformLocation(prog, name)
-  const mu = loc(meshProg)
-  const su = loc(splatProg)
+  const su = loc(sceneProg)
+  const pu = loc(splatProg)
   const maxPoint = (gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE) as Float32Array)[1] || 64
 
-  gl.useProgram(meshProg)
-  gl.uniform1f(mu('uAspect'), imgAspect)
-  gl.uniform1i(mu('uColor'), 0)
+  gl.useProgram(sceneProg)
+  gl.uniform1i(su('uColor'), 0)
+  gl.uniform1i(su('uDepth'), 1)
+  gl.uniform2f(su('uDepthTexel'), 1 / depthImg.naturalWidth, 1 / depthImg.naturalHeight)
+  gl.uniform2f(su('uColorTexel'), 1 / colorImg.naturalWidth, 1 / colorImg.naturalHeight)
+
   gl.useProgram(splatProg)
-  gl.uniform1f(su('uAspect'), imgAspect)
-  gl.uniform1f(su('uSwell'), HOVER_SWELL)
-  gl.uniform1f(su('uMaxSize'), maxPoint)
+  gl.uniform1f(pu('uSwell'), HOVER_SWELL)
+  gl.uniform1f(pu('uMaxSize'), maxPoint)
 
   gl.enable(gl.BLEND)
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
   gl.clearColor(0, 0, 0, 0)
 
   let dpr = 1
+  let baseW = 1
+  let baseH = 1
+  let focusX = 0.5
+  let focusY = 0.5
+
   const resize = () => {
     dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR)
     const r = el.getBoundingClientRect()
@@ -487,44 +596,29 @@ onMounted(async () => {
     el.height = Math.max(1, Math.round(r.height * dpr))
     gl.viewport(0, 0, el.width, el.height)
 
-    // Same cover crop as the photo underneath, slightly overscanned
-    const [fx, fy] = window.matchMedia(PHONE).matches ? props.focusPhone : props.focus
-    let dw: number
-    let dh: number
+    ;[focusX, focusY] = window.matchMedia(PHONE).matches ? props.focusPhone : props.focus
     if (el.width / el.height > imgAspect) {
-      dw = el.width
-      dh = el.width / imgAspect
+      baseW = el.width
+      baseH = el.width / imgAspect
     } else {
-      dh = el.height
-      dw = el.height * imgAspect
+      baseH = el.height
+      baseW = el.height * imgAspect
     }
-    const baseW = dw
-    const baseH = dh
-    dw *= OVERSCAN
-    dh *= OVERSCAN
-    const ox = (el.width - baseW) * fx - (dw - baseW) * fx
-    const oy = (el.height - baseH) * fy - (dh - baseH) * fy
 
     for (const [prog, u] of [
-      [meshProg, mu],
-      [splatProg, su],
+      [sceneProg, su],
+      [splatProg, pu],
     ] as const) {
       gl.useProgram(prog)
       gl.uniform2f(u('uCanvas'), el.width, el.height)
-      gl.uniform2f(u('uDispSize'), dw, dh)
-      gl.uniform2f(u('uDispOffset'), ox, oy)
       gl.uniform1f(u('uHoverRadius'), HOVER_RADIUS_CSS_PX * dpr)
     }
-    gl.useProgram(meshProg)
-    gl.uniform1f(mu('uCanvasH'), el.height)
     gl.useProgram(splatProg)
-    gl.uniform1f(su('uSpacing'), dw / gridW)
-    gl.uniform1f(su('uDpr'), dpr)
-    gl.uniform1f(su('uRepel'), HOVER_REPEL_CSS_PX * dpr)
+    gl.uniform1f(pu('uDpr'), dpr)
+    gl.uniform1f(pu('uRepel'), HOVER_REPEL_CSS_PX * dpr)
   }
   resize()
 
-  // Pointer: steer the camera and dissolve the photo into splats under it
   const mouse = { x: -9999, y: -9999, inside: false, nx: 0, ny: 0 }
   const onMove = (e: PointerEvent) => {
     const r = el.getBoundingClientRect()
@@ -533,87 +627,104 @@ onMounted(async () => {
     mouse.inside = x >= 0 && y >= 0 && x <= r.width && y <= r.height
     mouse.x = x * dpr
     mouse.y = y * dpr
-    mouse.nx = (x / r.width) * 2 - 1
-    mouse.ny = (y / r.height) * 2 - 1
+    mouse.nx = (x / Math.max(1, r.width)) * 2 - 1
+    mouse.ny = (y / Math.max(1, r.height)) * 2 - 1
   }
   const onLeave = () => {
     mouse.inside = false
   }
 
-  let yaw = 0
-  let pitch = 0
+  let shiftX = 0
+  let shiftY = 0
   let hover = 0
   let frame = 0
   let visible = true
   const start = performance.now()
-  let spatialStart = -1 // set on the first frame
+  let introStart = -1
   let settled = false
-  let settledCamera = false
-
+  let settledSweep = false
   let lastDraw = 0
+
   const draw = (now: number) => {
     frame = 0
-    // Idle frames are capped; the pop and hover run at the display's rate
-    const busy = !settledCamera || mouse.inside || hover > 0.01
+    const busy = !settledSweep || mouse.inside || hover > 0.008
     if (!busy && now - lastDraw < 1000 / IDLE_FPS - 2) {
       if (visible && !document.hidden) frame = requestAnimationFrame(draw)
       return
     }
+    const dt = lastDraw > 0 ? Math.min(0.1, (now - lastDraw) / 1000) : 1 / 60
     lastDraw = now
+
     const t = (now - start) / 1000
-    // The camera's slow idle orbit never stops, so the scene always reads as
-    // 3D; with the mouse over the hero it eases to 40% and the mouse steers
-    if (spatialStart < 0) spatialStart = t + SPATIAL_DELAY
-    // Flat photo -> 3D scene: depth springs in past full and settles back
-    // (ease-out-back), while the camera pushes in and swings once
-    const x = Math.min(1, Math.max(0, (t - spatialStart) / SPATIAL_SECONDS))
-    const depthAmt = x <= 0 ? 0 : 1 + 2.70158 * Math.pow(x - 1, 3) + 1.70158 * Math.pow(x - 1, 2)
-    // Camera: rises quickly to its peak a third of the way in, then glides back
-    // to rest with no jolt when the idle orbit takes over (zero speed at the end)
-    const xc = Math.min(1, Math.max(0, (t - spatialStart) / CAMERA_SECONDS))
-    const camKick = 6.75 * xc * (1 - xc) * (1 - xc)
-    if (xc >= 1) settledCamera = true
-    if (x >= 1 && !settled) {
+    if (introStart < 0) introStart = t + INTRO_DELAY
+
+    const xi = Math.min(1, Math.max(0, (t - introStart) / INTRO_SECONDS))
+    const depthAmt = 1 - Math.pow(1 - xi, 3)
+
+    const xs = Math.min(1, Math.max(0, (t - introStart) / SWEEP_SECONDS))
+    const sweep = 6.75 * xs * (1 - xs) * (1 - xs)
+    if (xs >= 1) settledSweep = true
+    if (xi >= 1 && !settled) {
       settled = true
       emit('settled')
     }
-    const idle = (mouse.inside ? 0.4 : 1) * Math.min(1, depthAmt)
-    const yawTarget = Math.sin(t * 0.23) * YAW_IDLE * idle + (mouse.inside ? -mouse.nx * YAW_MOUSE * depthAmt : 0)
-    const pitchTarget =
-      Math.sin(t * 0.31 + 1) * PITCH_IDLE * idle + (mouse.inside ? mouse.ny * PITCH_MOUSE * depthAmt : 0)
-    yaw += (yawTarget - yaw) * 0.05
-    pitch += (pitchTarget - pitch) * 0.05
-    hover += ((mouse.inside ? 1 : 0) - hover) * 0.08
-    const dolly = Math.sin(t * 0.25) * DOLLY * Math.min(1, depthAmt) + camKick * 0.22
-    const camYaw = yaw + camKick * 0.07
-    const camPitch = pitch - camKick * 0.025
+
+    const zoom = 1 + (OVERSCAN - 1) * depthAmt
+    const dw = baseW * zoom
+    const dh = baseH * zoom
+    const ox = (el.width - baseW) * focusX - (dw - baseW) * focusX
+    const oy = (el.height - baseH) * focusY - (dh - baseH) * focusY
+
+    const idleScale = (mouse.inside ? 0.4 : 1) * depthAmt
+    const targetX =
+      Math.sin(t * 0.24) * SHIFT_IDLE_X * idleScale +
+      (mouse.inside ? -mouse.nx * SHIFT_MOUSE_X * depthAmt : 0)
+    const targetY =
+      Math.sin(t * 0.31 + 1.1) * SHIFT_IDLE_Y * idleScale +
+      (mouse.inside ? -mouse.ny * SHIFT_MOUSE_Y * depthAmt : 0)
+
+    const kCam = 1 - Math.exp(-dt * 5.2)
+    const kHover = 1 - Math.exp(-dt * 7.0)
+    shiftX += (targetX - shiftX) * kCam
+    shiftY += (targetY - shiftY) * kCam
+    hover += ((mouse.inside ? 1 : 0) - hover) * kHover
+
+    const camShiftX = shiftX + sweep * 0.015
+    const camShiftY = shiftY - sweep * 0.005
+    const dolly = Math.sin(t * 0.23) * DOLLY_IDLE * depthAmt + sweep * 0.032
 
     gl.clear(gl.COLOR_BUFFER_BIT)
 
-    // Layer 1: the sharp photo
-    gl.useProgram(meshProg)
-    meshAttrs()
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf)
+    // Layer 1: Raymarched 3D sharp portrait
+    gl.useProgram(sceneProg)
+    quadAttrs()
     gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, tex)
-    gl.uniform2f(mu('uRot'), camYaw, camPitch)
-    gl.uniform1f(mu('uDolly'), dolly)
-    gl.uniform2f(mu('uMouse'), mouse.x, mouse.y)
-    gl.uniform1f(mu('uHover'), hover)
-    gl.uniform1f(mu('uDepthAmt'), depthAmt)
-    gl.drawElements(gl.TRIANGLES, idx.length, gl.UNSIGNED_SHORT, 0)
-
-    // Layer 2: near bokeh and the splats around the cursor
-    gl.useProgram(splatProg)
-    splatAttrs()
-    gl.uniform1f(su('uTime'), t)
-    gl.uniform2f(su('uRot'), camYaw, camPitch)
+    gl.bindTexture(gl.TEXTURE_2D, colorTex)
+    gl.activeTexture(gl.TEXTURE1)
+    gl.bindTexture(gl.TEXTURE_2D, depthTex)
+    gl.uniform2f(su('uDispSize'), dw, dh)
+    gl.uniform2f(su('uDispOffset'), ox, oy)
+    gl.uniform2f(su('uShift'), camShiftX, camShiftY)
     gl.uniform1f(su('uDolly'), dolly)
+    gl.uniform1f(su('uDepthAmt'), depthAmt)
     gl.uniform2f(su('uMouse'), mouse.x, mouse.y)
     gl.uniform1f(su('uHover'), hover)
-    gl.uniform1f(su('uDepthAmt'), depthAmt)
-    if (hover > 0.002) gl.drawArrays(gl.POINTS, 0, count)
-    else gl.drawArrays(gl.POINTS, firstNear, count - firstNear)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+
+    // Layer 2: Detailed Retina 3D pearls & hover glow
+    gl.useProgram(splatProg)
+    splatAttrs()
+    gl.uniform2f(pu('uDispSize'), dw, dh)
+    gl.uniform2f(pu('uDispOffset'), ox, oy)
+    gl.uniform2f(pu('uShift'), camShiftX, camShiftY)
+    gl.uniform1f(pu('uDolly'), dolly)
+    gl.uniform1f(pu('uDepthAmt'), depthAmt)
+    gl.uniform1f(pu('uTime'), t)
+    gl.uniform2f(pu('uMouse'), mouse.x, mouse.y)
+    gl.uniform1f(pu('uHover'), hover)
+    gl.uniform1f(pu('uSpacing'), dw / gridW)
+    if (hover > 0.003) gl.drawArrays(gl.POINTS, 0, count)
+    else if (firstNear < count) gl.drawArrays(gl.POINTS, firstNear, count - firstNear)
 
     if (!ready.value) {
       ready.value = true
@@ -626,7 +737,6 @@ onMounted(async () => {
     if (!frame && visible && !document.hidden) frame = requestAnimationFrame(draw)
   }
 
-  // Only animate while most of the hero is on screen and the tab is in front
   const io = new IntersectionObserver(
     ([entry]) => {
       visible = (entry?.intersectionRatio ?? 0) > 0.25
@@ -649,6 +759,10 @@ onMounted(async () => {
     if (frame) cancelAnimationFrame(frame)
     io.disconnect()
     ro.disconnect()
+    gl.deleteTexture(colorTex)
+    gl.deleteTexture(depthTex)
+    gl.deleteProgram(sceneProg)
+    gl.deleteProgram(splatProg)
     window.removeEventListener('pointermove', onMove)
     window.removeEventListener('pointerup', onLeave)
     document.documentElement.removeEventListener('pointerleave', onLeave)
@@ -669,7 +783,7 @@ onUnmounted(() => cleanup())
   inset: 0;
   width: 100%;
   height: 100%;
-  /* No fade: the first frame is the flat photo, so it takes over invisibly */
+  /* Frame 1 aligns 1:1 with the static <img> before springing into 3D */
   opacity: 0;
   pointer-events: none;
 }
